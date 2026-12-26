@@ -1,3 +1,4 @@
+import hmac
 import locale
 import os
 import re
@@ -54,6 +55,7 @@ parser.add_argument('--no-browser', action='store_true', help='Skip auto opening
 parser.add_argument('--port', type=int, help='Specify port number to listen on for web browser requests')
 parser.add_argument('--wifihost', type=str, help='Specify the wifi IP address to connect to')
 parser.add_argument('--udid', type=str, help='Specify the device udid to target')
+parser.add_argument('--api-token', type=str, default=os.environ.get('GEOPORT_API_TOKEN', ''), help='Optional Bearer token required for remote API access')
 args = parser.parse_args()
 #========= Arg Parser ========
 
@@ -80,6 +82,82 @@ logging.getLogger('werkzeug').disabled = True
 #log.disabled = True
 
 app = Flask(__name__)
+API_TOKEN = (args.api_token or "").strip()
+
+PUBLIC_PATHS = {'/', '/health', '/favicon.ico'}
+
+
+@app.before_request
+def _enforce_api_token():
+    if not API_TOKEN or request.method == 'OPTIONS' or request.path in PUBLIC_PATHS:
+        return None
+    auth = request.headers.get('Authorization', '')
+    expected = f'Bearer {API_TOKEN}'
+    if not hmac.compare_digest(auth, expected):
+        return jsonify({'error': 'Unauthorized: valid Bearer token required'}), 401
+    return None
+
+
+@app.route('/health', methods=['GET'])
+def health_check():
+    return jsonify({
+        'ok': True,
+        'auth_required': bool(API_TOKEN),
+        'remote_ip_supported': True,
+    })
+
+
+@app.route('/connect_remote_ip', methods=['POST'])
+def connect_remote_ip():
+    global udid, connection_type, rsd_data, rsd_host, rsd_port, _active_tunnel, _active_tunnel_udid, _active_rsd
+    data = request.get_json(silent=True) or {}
+    host = str(data.get('host', '')).strip()
+    target_udid = str(data.get('udid', '')).strip() or None
+    try:
+        port = int(data.get('port', 49152))
+    except (TypeError, ValueError):
+        return jsonify({'error': 'Port must be a valid integer'}), 400
+
+    if not host:
+        return jsonify({'error': 'Remote iPhone IP or hostname is required'}), 400
+    if not (1 <= port <= 65535):
+        return jsonify({'error': 'Port must be between 1 and 65535'}), 400
+
+    async def _connect_remote():
+        global _active_tunnel, _active_tunnel_udid, _active_rsd, rsd_host, rsd_port, rsd_data, udid, connection_type
+        await _close_userspace_tunnel()
+        tunnel = UserspaceRsdTunnel(
+            serial=target_udid,
+            autopair=True,
+            remotepairing=True,
+            remotepairing_address=(host, port),
+        )
+        rsd = await tunnel.aopen()
+        try:
+            await auto_mount(rsd)
+        except Exception as mount_err:
+            logger.warning(f"auto_mount warning (remote IP): {mount_err}")
+        _active_tunnel = tunnel
+        _active_tunnel_udid = rsd.udid
+        _active_rsd = rsd
+        udid = rsd.udid
+        connection_type = 'RemoteIP'
+        rsd_host = rsd.service.address[0]
+        rsd_port = str(rsd.service.address[1])
+        rsd_data = [rsd_host, rsd_port]
+        rsd_data_map.setdefault(udid, {})['RemoteIP'] = {'host': rsd_host, 'port': rsd_port}
+        return {
+            'udid': rsd.udid,
+            'product_version': getattr(rsd, 'product_version', ''),
+            'rsd_data': rsd_data,
+        }
+
+    try:
+        info = _run_pmd(_connect_remote(), timeout=90)
+        return jsonify(info)
+    except Exception as e:
+        logger.error(f"Remote IP connect failed ({host}:{port}): {e}")
+        return jsonify({'error': f'Failed to connect to {host}:{port}: {e}'}), 502
 
 # Define constants
 # Get the home directory of the current user

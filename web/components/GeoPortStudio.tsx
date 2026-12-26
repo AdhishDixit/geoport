@@ -6,6 +6,7 @@ import {
   Bookmark,
   BookmarkPlus,
   Crosshair,
+  Globe,
   Loader2,
   MapPin,
   Moon,
@@ -17,6 +18,7 @@ import {
   Sun,
   Trash2,
   Unplug,
+  Wifi,
 } from "lucide-react";
 import { createClient } from "@/utils/supabase/client";
 import type { DeviceEntry, DeviceInfo, SavedLocation } from "@/types/geoport";
@@ -80,8 +82,50 @@ export default function GeoPortStudio({
     longitude: number;
   } | null>(null);
   const [backendOffline, setBackendOffline] = useState<boolean>(false);
+  const [connectionMode, setConnectionMode] = useState<"local" | "remote">("local");
+  const [bridgeUrl, setBridgeUrl] = useState<string>("");
+  const [bridgeToken, setBridgeToken] = useState<string>("");
+  const [showRemoteIpForm, setShowRemoteIpForm] = useState<boolean>(false);
+  const [remoteIpHost, setRemoteIpHost] = useState<string>("");
+  const [remoteIpPort, setRemoteIpPort] = useState<string>("49152");
+  const [remoteIpUdid, setRemoteIpUdid] = useState<string>("");
+  const [isTestingBridge, setIsTestingBridge] = useState<boolean>(false);
 
   const [toasts, setToasts] = useState<Toast[]>([]);
+
+  useEffect(() => {
+    try {
+      const savedMode = localStorage.getItem("geoport.connectionMode");
+      const savedUrl = localStorage.getItem("geoport.bridgeUrl");
+      const savedToken = localStorage.getItem("geoport.bridgeToken");
+      if (savedMode === "remote") setConnectionMode("remote");
+      if (savedUrl) setBridgeUrl(savedUrl);
+      if (savedToken) setBridgeToken(savedToken);
+    } catch {
+      // ignore storage errors
+    }
+  }, []);
+
+  const bridgeFetch = useCallback(
+    async (
+      endpoint: string,
+      init: RequestInit = {},
+      override?: { mode: "local" | "remote"; url: string; token: string }
+    ) => {
+      const mode = override?.mode ?? connectionMode;
+      const url = (override?.url ?? bridgeUrl).trim();
+      const token = (override?.token ?? bridgeToken).trim();
+      const headers = new Headers(init.headers);
+      if (mode === "remote" && url) {
+        headers.set("x-bridge-url", url);
+      }
+      if (token) {
+        headers.set("x-bridge-token", token);
+      }
+      return fetch(`/api/bridge/${endpoint}`, { ...init, headers });
+    },
+    [bridgeToken, bridgeUrl, connectionMode]
+  );
 
   const pushToast = useCallback(
     (kind: Toast["kind"], message: string) => {
@@ -108,63 +152,169 @@ export default function GeoPortStudio({
     setCoordInput(`${roundedLat}, ${roundedLng}`);
   }, []);
 
-  const refreshDevices = useCallback(async () => {
-    setIsLoadingDevices(true);
-    try {
-      const res = await fetch("/api/geoport/list_devices");
-      if (!res.ok) {
-        throw new Error(`Flask backend returned HTTP ${res.status}`);
-      }
-      const data = await res.json();
-      setBackendOffline(false);
-      if (data?.error) {
-        const msg = String(data.error).includes("PasswordProtected")
-          ? "iPhone is locked. Unlock it, tap Trust if prompted, and refresh."
-          : String(data.error);
-        pushToast("error", msg);
-        setDevices([]);
-        return;
-      }
-
-      const entries: DeviceEntry[] = [];
-      Object.entries(data || {}).forEach(([udid, connMap]) => {
-        if (!connMap || typeof connMap !== "object") return;
-        Object.entries(connMap as Record<string, DeviceInfo[]>).forEach(
-          ([connectionType, list]) => {
-            if (!Array.isArray(list)) return;
-            list.forEach((info) => {
-              const label = `${info.DeviceName} (${connectionType} · iOS ${info.ProductVersion})`;
-              entries.push({
-                key: `${udid}::${connectionType}`,
-                udid,
-                connectionType: info.ConnectionType || connectionType,
-                label,
-                info,
-              });
-            });
+  const refreshDevices = useCallback(
+    async (override?: { mode: "local" | "remote"; url: string; token: string }) => {
+      setIsLoadingDevices(true);
+      try {
+        const res = await bridgeFetch("list_devices", {}, override);
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          if (res.status === 401) {
+            pushToast("error", "Invalid Access Token for Remote Bridge.");
+          } else if (res.status === 400 && data?.error) {
+            setBackendOffline(true);
+            setDevices([]);
+            return;
+          } else {
+            throw new Error(data?.error || `Bridge returned HTTP ${res.status}`);
           }
-        );
-      });
+          setDevices([]);
+          return;
+        }
+        setBackendOffline(false);
+        if (data?.error) {
+          const msg = String(data.error).includes("PasswordProtected")
+            ? "iPhone is locked. Unlock it, tap Trust if prompted, and refresh."
+            : String(data.error);
+          pushToast("error", msg);
+          setDevices([]);
+          return;
+        }
 
-      setDevices(entries);
-      if (entries.length > 0) {
-        setSelectedDeviceKey((prev) =>
-          entries.some((e) => e.key === prev) ? prev : entries[0].key
-        );
-      } else {
-        setSelectedDeviceKey("");
+        const entries: DeviceEntry[] = [];
+        Object.entries(data || {}).forEach(([udid, connMap]) => {
+          if (!connMap || typeof connMap !== "object") return;
+          Object.entries(connMap as Record<string, DeviceInfo[]>).forEach(
+            ([connectionType, list]) => {
+              if (!Array.isArray(list)) return;
+              list.forEach((info) => {
+                const label = `${info.DeviceName} (${connectionType} · iOS ${info.ProductVersion})`;
+                entries.push({
+                  key: `${udid}::${connectionType}`,
+                  udid,
+                  connectionType: info.ConnectionType || connectionType,
+                  label,
+                  info,
+                });
+              });
+            }
+          );
+        });
+
+        setDevices(entries);
+        if (entries.length > 0) {
+          setSelectedDeviceKey((prev) =>
+            entries.some((e) => e.key === prev) ? prev : entries[0].key
+          );
+        } else {
+          setSelectedDeviceKey("");
+        }
+      } catch {
+        setBackendOffline(true);
+        setDevices([]);
+      } finally {
+        setIsLoadingDevices(false);
       }
-    } catch {
-      setBackendOffline(true);
-      setDevices([]);
-    } finally {
-      setIsLoadingDevices(false);
-    }
-  }, [pushToast]);
+    },
+    [bridgeFetch, pushToast]
+  );
 
   useEffect(() => {
     void refreshDevices();
   }, [refreshDevices]);
+
+  const handleSaveAndTestBridge = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmedUrl = bridgeUrl.trim().replace(/\/+$/, "");
+    const trimmedToken = bridgeToken.trim();
+    if (!trimmedUrl) {
+      pushToast("error", "Enter your Remote Bridge HTTPS URL.");
+      return;
+    }
+    setIsTestingBridge(true);
+    try {
+      const override = {
+        mode: "remote" as const,
+        url: trimmedUrl,
+        token: trimmedToken,
+      };
+      const healthRes = await bridgeFetch("health", {}, override);
+      const health = await healthRes.json().catch(() => ({}));
+      if (!healthRes.ok) {
+        throw new Error(health?.error || `Health check failed (HTTP ${healthRes.status})`);
+      }
+      setConnectionMode("remote");
+      setBridgeUrl(trimmedUrl);
+      setBridgeToken(trimmedToken);
+      try {
+        localStorage.setItem("geoport.connectionMode", "remote");
+        localStorage.setItem("geoport.bridgeUrl", trimmedUrl);
+        localStorage.setItem("geoport.bridgeToken", trimmedToken);
+      } catch {
+        // ignore storage errors
+      }
+      setBackendOffline(false);
+      pushToast("success", "Connected to Remote Bridge.");
+      await refreshDevices(override);
+    } catch (err) {
+      pushToast(
+        "error",
+        err instanceof Error ? err.message : "Could not reach Remote Bridge."
+      );
+    } finally {
+      setIsTestingBridge(false);
+    }
+  };
+
+  const handleSwitchMode = (mode: "local" | "remote") => {
+    setConnectionMode(mode);
+    try {
+      localStorage.setItem("geoport.connectionMode", mode);
+    } catch {
+      // ignore storage errors
+    }
+    if (mode === "local") {
+      void refreshDevices({ mode: "local", url: "", token: "" });
+    }
+  };
+
+  const handleConnectRemoteIp = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const host = remoteIpHost.trim();
+    if (!host) {
+      pushToast("error", "Enter the iPhone's Tailscale/WireGuard/LAN IP.");
+      return;
+    }
+    setIsConnecting(true);
+    try {
+      const res = await bridgeFetch("connect_remote_ip", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          host,
+          port: Number(remoteIpPort) || 49152,
+          udid: remoteIpUdid.trim() || undefined,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || data?.error) {
+        throw new Error(data?.error || `Remote IP connect failed (HTTP ${res.status})`);
+      }
+      setIsConnected(true);
+      setConnectedLabel(
+        `Remote IP (${host}:${Number(remoteIpPort) || 49152}${data.product_version ? ` · iOS ${data.product_version}` : ""})`
+      );
+      setBackendOffline(false);
+      pushToast("success", `Connected to iPhone at ${host}.`);
+    } catch (err) {
+      pushToast(
+        "error",
+        err instanceof Error ? err.message : "Remote IP connection failed."
+      );
+    } finally {
+      setIsConnecting(false);
+    }
+  };
 
   const refreshSavedLocations = useCallback(async () => {
     const { data, error } = await supabase
@@ -297,7 +447,7 @@ export default function GeoPortStudio({
     }
     setIsConnecting(true);
     try {
-      const res = await fetch("/api/geoport/connect_device", {
+      const res = await bridgeFetch("connect_device", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -331,7 +481,7 @@ export default function GeoPortStudio({
 
   const handleDisconnect = async () => {
     try {
-      await fetch("/api/geoport/stop_tunnel", {
+      await bridgeFetch("stop_tunnel", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({}),
@@ -353,14 +503,14 @@ export default function GeoPortStudio({
     setIsSimulating(true);
     try {
       setSelectedCoords(targetLat, targetLng);
-      const upd = await fetch("/api/geoport/update_location", {
+      const upd = await bridgeFetch("update_location", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ lat: targetLat, lng: targetLng }),
       });
       if (!upd.ok) throw new Error("Failed to send coordinates to backend.");
 
-      const res = await fetch("/api/geoport/set_location", {
+      const res = await bridgeFetch("set_location", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({}),
@@ -393,7 +543,7 @@ export default function GeoPortStudio({
   const handleStopSimulation = async () => {
     setIsSimulating(true);
     try {
-      const res = await fetch("/api/geoport/stop_location", {
+      const res = await bridgeFetch("stop_location", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({}),
@@ -432,7 +582,7 @@ export default function GeoPortStudio({
   return (
     <div className="flex h-screen flex-col overflow-hidden bg-slate-950 text-slate-100 md:flex-row">
       {/* Sidebar */}
-      <aside className="flex h-full w-full flex-col border-b border-slate-800 bg-slate-900/95 md:w-[390px] md:shrink-0 md:border-r md:border-b-0">
+      <aside className="flex h-auto max-h-[55vh] w-full flex-col border-b border-slate-800 bg-slate-900/95 md:h-full md:max-h-none md:w-[390px] md:shrink-0 md:border-r md:border-b-0">
         {/* Header */}
         <header className="flex items-center justify-between border-b border-slate-800 px-5 py-4">
           <div className="flex items-center gap-2.5">
@@ -492,10 +642,78 @@ export default function GeoPortStudio({
               </span>
             </div>
 
+            {/* Local vs Over Internet switch */}
+            <div className="grid grid-cols-2 gap-1 rounded-lg border border-slate-800 bg-slate-900 p-1 text-xs">
+              <button
+                type="button"
+                onClick={() => handleSwitchMode("local")}
+                className={`flex items-center justify-center gap-1.5 rounded-md py-1.5 font-medium transition ${
+                  connectionMode === "local"
+                    ? "bg-sky-500/20 text-sky-300"
+                    : "text-slate-400 hover:text-slate-200"
+                }`}
+              >
+                <Smartphone className="h-3.5 w-3.5" />
+                Local
+              </button>
+              <button
+                type="button"
+                onClick={() => handleSwitchMode("remote")}
+                className={`flex items-center justify-center gap-1.5 rounded-md py-1.5 font-medium transition ${
+                  connectionMode === "remote"
+                    ? "bg-sky-500/20 text-sky-300"
+                    : "text-slate-400 hover:text-slate-200"
+                }`}
+              >
+                <Globe className="h-3.5 w-3.5" />
+                Over Internet
+              </button>
+            </div>
+
+            {connectionMode === "remote" && (
+              <form onSubmit={handleSaveAndTestBridge} className="space-y-2 rounded-lg border border-slate-800 bg-slate-900/70 p-2.5">
+                <input
+                  type="url"
+                  value={bridgeUrl}
+                  onChange={(e) => setBridgeUrl(e.target.value)}
+                  placeholder="https://your-tunnel.trycloudflare.com"
+                  className="w-full rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-[11px] text-slate-100 placeholder:text-slate-500 outline-none focus:border-sky-500"
+                />
+                <input
+                  type="password"
+                  value={bridgeToken}
+                  onChange={(e) => setBridgeToken(e.target.value)}
+                  placeholder="Access Token (from ./start-remote.sh)"
+                  className="w-full rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-[11px] text-slate-100 placeholder:text-slate-500 outline-none focus:border-sky-500"
+                />
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[10px] text-slate-500">
+                    Stored only in this browser
+                  </span>
+                  <button
+                    type="submit"
+                    disabled={isTestingBridge}
+                    className="rounded-md bg-sky-500/20 px-2.5 py-1 text-[11px] font-medium text-sky-300 transition hover:bg-sky-500 hover:text-slate-950 disabled:opacity-50"
+                  >
+                    {isTestingBridge ? "Testing…" : "Test & Save"}
+                  </button>
+                </div>
+              </form>
+            )}
+
             {backendOffline && (
               <p className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
-                Start Flask backend on port 54321:{" "}
-                <code className="font-mono">.venv/bin/python src/main.py --port 54321</code>
+                {connectionMode === "remote" ? (
+                  <>
+                    Run <code className="font-mono">./start-remote.sh</code> on your Mac and paste the HTTPS Bridge URL + token above.
+                  </>
+                ) : (
+                  <>
+                    Start Flask backend on port 54321:{" "}
+                    <code className="font-mono">.venv/bin/python src/main.py --port 54321</code>{" "}
+                    or switch to <strong>Over Internet</strong>.
+                  </>
+                )}
               </p>
             )}
 
@@ -581,6 +799,57 @@ export default function GeoPortStudio({
                 )}
                 Connect Device
               </button>
+            )}
+
+            {/* Remote IP / VPN pairing toggle */}
+            {!isConnected && (
+              <div className="pt-1">
+                <button
+                  type="button"
+                  onClick={() => setShowRemoteIpForm((v) => !v)}
+                  className="flex items-center gap-1.5 text-[11px] text-slate-400 transition hover:text-sky-300"
+                >
+                  <Wifi className="h-3 w-3" />
+                  {showRemoteIpForm ? "Hide" : "Connect by Remote IP / VPN (Tailscale)"}
+                </button>
+                {showRemoteIpForm && (
+                  <form
+                    onSubmit={handleConnectRemoteIp}
+                    className="mt-2 space-y-2 rounded-lg border border-slate-800 bg-slate-900/70 p-2.5"
+                  >
+                    <div className="flex gap-2">
+                      <input
+                        type="text"
+                        value={remoteIpHost}
+                        onChange={(e) => setRemoteIpHost(e.target.value)}
+                        placeholder="iPhone IP (e.g. 100.x.y.z)"
+                        className="min-w-0 flex-1 rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-[11px] text-slate-100 placeholder:text-slate-500 outline-none focus:border-sky-500"
+                      />
+                      <input
+                        type="number"
+                        value={remoteIpPort}
+                        onChange={(e) => setRemoteIpPort(e.target.value)}
+                        placeholder="49152"
+                        className="w-20 rounded-md border border-slate-700 bg-slate-950 px-2 py-1.5 font-mono text-[11px] text-slate-100 outline-none focus:border-sky-500"
+                      />
+                    </div>
+                    <input
+                      type="text"
+                      value={remoteIpUdid}
+                      onChange={(e) => setRemoteIpUdid(e.target.value)}
+                      placeholder="Optional UDID"
+                      className="w-full rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-[11px] text-slate-100 placeholder:text-slate-500 outline-none focus:border-sky-500"
+                    />
+                    <button
+                      type="submit"
+                      disabled={isConnecting}
+                      className="w-full rounded-md bg-slate-800 py-1.5 text-xs font-medium text-slate-200 transition hover:bg-slate-700 disabled:opacity-50"
+                    >
+                      {isConnecting ? "Connecting…" : "Connect via Remote IP"}
+                    </button>
+                  </form>
+                )}
+              </div>
             )}
           </section>
 
