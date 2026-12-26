@@ -723,13 +723,13 @@ async function initializeMap(userLocale) {
     // }).addTo(map);
 
 
-    // Stadia Maps rejects keyless requests from non-localhost domains (401),
-    // so default to a provider that works on any host.
-    CartoDB_Voyager.addTo(map);
+    // Stadia Maps (401) and CARTO ("API key required") reject keyless requests
+    // from non-localhost domains, so default to a provider that works on any host.
+    Esri_WorldStreetMap.addTo(map);
 
     // Define tile layer control options
     var baseLayers = {
-        "CartoDB Voyager": CartoDB_Voyager,
+        "Esri World Street Map": Esri_WorldStreetMap,
         "Stadia Maps": stadiaTileLayer,
         "OpenStreetMap": openStreetMapTileLayer,
         "OpenStreetMap_HOT": OpenStreetMap_HOT,
@@ -741,9 +741,9 @@ async function initializeMap(userLocale) {
         "Stadia Stamen Toner": Stadia_StamenToner,
         "Stadia Stamen Watercolor": Stadia_StamenWatercolor,
         "Stadia Stamen Terrain": Stadia_StamenTerrain,
-        "Esri World Street Map": Esri_WorldStreetMap,
         "Esri World Topo Map": Esri_WorldTopoMap,
         "Esri World Imagery": Esri_WorldImagery,
+        "CartoDB Voyager": CartoDB_Voyager,
 
 
     };
