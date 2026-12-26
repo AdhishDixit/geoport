@@ -1,4 +1,6 @@
 import hmac
+import ipaddress
+import json
 import locale
 import os
 import re
@@ -26,11 +28,11 @@ from pymobiledevice3.usbmux import list_devices
 from pymobiledevice3.services.mobile_image_mounter import auto_mount
 from pymobiledevice3.lockdown import create_using_usbmux, create_using_tcp
 from pymobiledevice3.services.amfi import AmfiService
-from pymobiledevice3.exceptions import DeviceHasPasscodeSetError, NoDeviceConnectedError
+from pymobiledevice3.exceptions import AlreadyMountedError, DeviceHasPasscodeSetError, NoDeviceConnectedError
 from pymobiledevice3.services.dvt.instruments.dvt_provider import DvtProvider
 from pymobiledevice3.services.dvt.instruments.location_simulation import LocationSimulation
 from pymobiledevice3.remote.remote_service_discovery import RemoteServiceDiscoveryService
-from pymobiledevice3.remote.userspace_tunnel import UserspaceRsdTunnel
+from pymobiledevice3.remote.userspace_tunnel import TunnelProvider, UserspaceRsdTunnel
 from pymobiledevice3.remote.utils import stop_remoted_if_required, resume_remoted_if_required, get_rsds
 from pymobiledevice3.remote.tunnel_service import create_core_device_tunnel_service_using_rsd, get_remote_pairing_tunnel_services, start_tunnel, create_core_device_tunnel_service_using_remotepairing, get_core_device_tunnel_services, CoreDeviceTunnelProxy
 #from pymobiledevice3.cli.remote import install_driver_if_required
@@ -223,6 +225,74 @@ _active_tunnel_udid = None
 _active_rsd = None
 _active_dvt = None
 _active_loc = None
+_wifi_bonjour_ips = {}
+
+
+def _known_udids_file():
+    return get_home_folder() / "geoport_known_udids.json"
+
+
+def _load_known_udids():
+    path = _known_udids_file()
+    try:
+        data = json.loads(path.read_text())
+        if isinstance(data, list):
+            return [str(x) for x in data if x]
+    except Exception:
+        pass
+    return []
+
+
+def _remember_known_udid(dev_udid):
+    if not dev_udid:
+        return
+    udids = _load_known_udids()
+    if dev_udid in udids:
+        return
+    udids.append(dev_udid)
+    try:
+        path = _known_udids_file()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(udids))
+    except Exception as e:
+        logger.warning(f"Could not save known UDID cache: {e}")
+
+
+async def _create_wifi_lockdown(host, target_udid):
+    home = get_home_folder()
+    pr = await get_preferred_pair_record(target_udid, home)
+    if pr is None:
+        return None
+    return await create_using_tcp(
+        hostname=host,
+        identifier=target_udid,
+        pair_record=pr,
+        autopair=False,
+    )
+
+
+def _pick_lan_address(service):
+    ipv4s = []
+    others = []
+    for addr in getattr(service, 'addresses', []) or []:
+        ip_str = str(getattr(addr, 'ip', ''))
+        if not ip_str:
+            continue
+        try:
+            ip_obj = ipaddress.ip_address(ip_str)
+            if ip_obj.is_loopback or ip_obj.is_link_local:
+                continue
+            if isinstance(ip_obj, ipaddress.IPv4Address):
+                ipv4s.append(ip_str)
+            else:
+                others.append(ip_str)
+        except ValueError:
+            continue
+    if ipv4s:
+        return ipv4s[0]
+    if others:
+        return others[0]
+    return None
 
 
 def _ensure_pmd_loop():
@@ -293,25 +363,57 @@ def _is_active_tunnel_alive(target_udid):
     return True
 
 
-async def _ensure_userspace_rsd(target_udid, force_reconnect=False):
+async def _ensure_userspace_rsd(target_udid, force_reconnect=False, preferred_conn=None):
     global _active_tunnel, _active_tunnel_udid, _active_rsd, rsd_host, rsd_port, rsd_data
     if not force_reconnect and _is_active_tunnel_alive(target_udid):
         return _active_rsd
     await _close_userspace_tunnel()
-    tunnel = UserspaceRsdTunnel(serial=target_udid, autopair=True)
-    rsd = await tunnel.aopen()
+
+    conn = preferred_conn or connection_type or 'USB'
+    wifi_ip = _wifi_bonjour_ips.get(target_udid)
+
+    async def _open_wifi_tunnel(ip):
+        async def _factory():
+            ld = await _create_wifi_lockdown(ip, target_udid)
+            if ld is None:
+                raise RuntimeError("No saved pairing record found; connect via USB once to pair.")
+            proxy = await CoreDeviceTunnelProxy.create(ld)
+            return TunnelProvider(service=proxy, lockdown=ld)
+        t = UserspaceRsdTunnel(provider_factory=_factory)
+        r = await t.aopen()
+        return t, r
+
+    tunnel = None
+    rsd = None
+    if conn in ('Wifi', 'Network') and wifi_ip:
+        logger.info(f"Opening Wi-Fi UserspaceRsdTunnel to {target_udid} via {wifi_ip}")
+        tunnel, rsd = await _open_wifi_tunnel(wifi_ip)
+    else:
+        try:
+            tunnel = UserspaceRsdTunnel(serial=target_udid, autopair=True)
+            rsd = await tunnel.aopen()
+        except Exception as usb_err:
+            if wifi_ip:
+                logger.warning(f"USB tunnel failed ({usb_err}); falling back to Wi-Fi {wifi_ip}")
+                tunnel, rsd = await _open_wifi_tunnel(wifi_ip)
+            else:
+                raise
+
     try:
         await auto_mount(rsd)
         logger.info(f"Developer disk image ready for {target_udid}")
+    except AlreadyMountedError:
+        logger.info(f"Developer disk image already mounted for {target_udid}")
     except Exception as e:
-        logger.warning(f"auto_mount warning (may already be mounted): {e}")
+        logger.warning(f"auto_mount warning: {e}")
+
     _active_tunnel = tunnel
     _active_tunnel_udid = target_udid
     _active_rsd = rsd
     rsd_host = rsd.service.address[0]
     rsd_port = str(rsd.service.address[1])
     rsd_data = [rsd_host, rsd_port]
-    rsd_data_map.setdefault(target_udid, {})[connection_type or 'USB'] = {"host": rsd_host, "port": rsd_port}
+    rsd_data_map.setdefault(target_udid, {})[conn] = {"host": rsd_host, "port": rsd_port}
     return rsd
 
 
@@ -729,7 +831,20 @@ def check_pair_record(udid):
 
 def check_developer_mode(udid, connection_type):
     async def _check():
-        ld = await create_using_usbmux(udid, connection_type=connection_type, autopair=True)
+        wifi_ip = _wifi_bonjour_ips.get(udid)
+        if connection_type in ('Wifi', 'Network') and wifi_ip:
+            ld = await _create_wifi_lockdown(wifi_ip, udid)
+            if ld is None:
+                raise RuntimeError("No saved pairing record found; connect via USB once to pair.")
+        else:
+            try:
+                ld = await create_using_usbmux(udid, connection_type=connection_type, autopair=True)
+            except Exception:
+                if not wifi_ip:
+                    raise
+                ld = await _create_wifi_lockdown(wifi_ip, udid)
+                if ld is None:
+                    raise
         try:
             return await ld.get_developer_mode_status()
         finally:
@@ -845,10 +960,9 @@ def connect_device():
     if connection_type == "USB":
         return connect_usb(data)
 
-    elif connection_type == "Network":
-        # UserspaceRsdTunnel can connect over USB or Wi-Fi/RemotePairing without sudo
+    elif connection_type in ("Network", "Wifi"):
         try:
-            rsd = _run_pmd(_ensure_userspace_rsd(udid), timeout=90)
+            rsd = _run_pmd(_ensure_userspace_rsd(udid, preferred_conn=connection_type), timeout=90)
             rsd_host, rsd_port = rsd.service.address[0], str(rsd.service.address[1])
             rsd_data = [rsd_host, rsd_port]
             rsd_data_map.setdefault(udid, {})[connection_type] = {"host": rsd_host, "port": rsd_port}
@@ -1293,6 +1407,7 @@ def py_list_devices():
         for device in all_devices:
             dev_udid = device.serial
             dev_conn_type = device.connection_type
+            _remember_known_udid(dev_udid)
             ld = await create_using_usbmux(dev_udid, connection_type=dev_conn_type, autopair=True)
             try:
                 info = dict(ld.short_info)
@@ -1308,6 +1423,40 @@ def py_list_devices():
 
             label = "Wifi" if dev_conn_type == "Network" else dev_conn_type
             connected_devices.setdefault(dev_udid, {}).setdefault(label, []).append(info)
+
+        # Fallback: Bonjour mobdev2 discovery for paired iPhones on the same Wi-Fi that usbmuxd omits
+        known_udids = _load_known_udids()
+        if known_udids:
+            try:
+                services = await browse_mobdev2(timeout=3)
+                for svc in services:
+                    ip = _pick_lan_address(svc)
+                    if not ip:
+                        continue
+                    for known_udid in known_udids:
+                        if "Wifi" in connected_devices.get(known_udid, {}):
+                            continue
+                        try:
+                            ld = await _create_wifi_lockdown(ip, known_udid)
+                            if ld is None or not ld.paired:
+                                if ld is not None:
+                                    await ld.close()
+                                continue
+                            try:
+                                info = dict(ld.short_info)
+                                info['ConnectionType'] = 'Network'
+                                info['wifiState'] = True
+                                info['userLocale'] = country
+                                _wifi_bonjour_ips[known_udid] = ip
+                                connected_devices.setdefault(known_udid, {}).setdefault("Wifi", []).append(info)
+                                logger.info(f"Discovered paired iPhone over Bonjour Wi-Fi: {known_udid} at {ip}")
+                                break
+                            finally:
+                                await ld.close()
+                        except Exception as bonjour_err:
+                            logger.debug(f"Bonjour TCP check failed for {ip} ({known_udid}): {bonjour_err}")
+            except Exception as e:
+                logger.warning(f"Bonjour mobdev2 scan warning: {e}")
 
         return connected_devices
 
