@@ -22,13 +22,14 @@ requests.packages.urllib3.disable_warnings(category=InsecureRequestWarning)
 from contextlib import asynccontextmanager
 
 from pymobiledevice3.usbmux import list_devices
-from pymobiledevice3.cli.mounter import auto_mount
-from pymobiledevice3.lockdown import create_using_usbmux, create_using_tcp, get_mobdev2_lockdowns
+from pymobiledevice3.services.mobile_image_mounter import auto_mount
+from pymobiledevice3.lockdown import create_using_usbmux, create_using_tcp
 from pymobiledevice3.services.amfi import AmfiService
 from pymobiledevice3.exceptions import DeviceHasPasscodeSetError, NoDeviceConnectedError
-from pymobiledevice3.services.dvt.dvt_secure_socket_proxy import DvtSecureSocketProxyService
+from pymobiledevice3.services.dvt.instruments.dvt_provider import DvtProvider
 from pymobiledevice3.services.dvt.instruments.location_simulation import LocationSimulation
 from pymobiledevice3.remote.remote_service_discovery import RemoteServiceDiscoveryService
+from pymobiledevice3.remote.userspace_tunnel import UserspaceRsdTunnel
 from pymobiledevice3.remote.utils import stop_remoted_if_required, resume_remoted_if_required, get_rsds
 from pymobiledevice3.remote.tunnel_service import create_core_device_tunnel_service_using_rsd, get_remote_pairing_tunnel_services, start_tunnel, create_core_device_tunnel_service_using_remotepairing, get_core_device_tunnel_services, CoreDeviceTunnelProxy
 #from pymobiledevice3.cli.remote import install_driver_if_required
@@ -36,12 +37,15 @@ from pymobiledevice3.osu.os_utils import get_os_utils
 from pymobiledevice3.bonjour import DEFAULT_BONJOUR_TIMEOUT, browse_mobdev2
 from pymobiledevice3.pair_records import get_local_pairing_record, get_remote_pairing_record_filename, get_preferred_pair_record
 from pymobiledevice3.common import get_home_folder
-from pymobiledevice3.cli.remote import cli_install_wetest_drivers
 
 from pymobiledevice3.cli.remote import tunnel_task
 from pymobiledevice3.lockdown import LockdownClient
 from pymobiledevice3.lockdown_service_provider import LockdownServiceProvider
 from pymobiledevice3.remote.common import TunnelProtocol
+
+
+def cli_install_wetest_drivers():
+    pass
 
 #========= Arg Parser ========
 # Parse command-line arguments
@@ -122,16 +126,144 @@ platform = {
     'darwin': 'MacOS',
 }.get(current_platform, 'Unknown')
 
-# Check if running as sudo
+# Check if running as sudo (root-free UserspaceRsdTunnel is enabled on macOS)
 if current_platform == "darwin":
     if os.geteuid() != 0:
-        logger.error("*********************** WARNING ***********************")
-        logger.error("Not running as Sudo, this probably isn't going to work")
-        logger.error("*********************** WARNING ***********************")
-        sudo_message = "Not running as Sudo, this probably isn't going to work"
+        logger.info("Running without sudo using root-free userspace RSD tunnel")
+        sudo_message = ""
     else:
         logger.info("Running as Sudo")
         sudo_message = ""
+
+
+#========= In-process root-free Userspace RSD Tunnel manager ========
+_pmd_loop = None
+_pmd_thread = None
+_pmd_lock = threading.Lock()
+_active_tunnel = None
+_active_tunnel_udid = None
+_active_rsd = None
+_active_dvt = None
+_active_loc = None
+
+
+def _ensure_pmd_loop():
+    global _pmd_loop, _pmd_thread
+    with _pmd_lock:
+        if _pmd_loop is None or _pmd_loop.is_closed():
+            ready = threading.Event()
+
+            def _runner():
+                global _pmd_loop
+                loop = asyncio.new_event_loop()
+                asyncio.set_event_loop(loop)
+                _pmd_loop = loop
+                ready.set()
+                loop.run_forever()
+
+            _pmd_thread = threading.Thread(target=_runner, name="pmd-loop", daemon=True)
+            _pmd_thread.start()
+            ready.wait(timeout=5)
+    return _pmd_loop
+
+
+def _run_pmd(coro, timeout=90):
+    loop = _ensure_pmd_loop()
+    future = asyncio.run_coroutine_threadsafe(coro, loop)
+    return future.result(timeout=timeout)
+
+
+async def _close_location_session():
+    global _active_dvt, _active_loc
+    if _active_loc is not None:
+        try:
+            await _active_loc.clear()
+        except Exception as e:
+            logger.warning(f"Error clearing location: {e}")
+        try:
+            await _active_loc.__aexit__(None, None, None)
+        except Exception as e:
+            logger.warning(f"Error closing LocationSimulation: {e}")
+        _active_loc = None
+    if _active_dvt is not None:
+        try:
+            await _active_dvt.__aexit__(None, None, None)
+        except Exception as e:
+            logger.warning(f"Error closing DvtProvider: {e}")
+        _active_dvt = None
+
+
+async def _close_userspace_tunnel():
+    global _active_tunnel, _active_tunnel_udid, _active_rsd
+    await _close_location_session()
+    if _active_tunnel is not None:
+        try:
+            await _active_tunnel.aclose()
+        except Exception as e:
+            logger.warning(f"Error closing UserspaceRsdTunnel: {e}")
+    _active_tunnel = None
+    _active_tunnel_udid = None
+    _active_rsd = None
+
+
+def _is_active_tunnel_alive(target_udid):
+    if _active_rsd is None or _active_tunnel is None or _active_tunnel_udid != target_udid:
+        return False
+    # UserspaceRsdTunnel sets _stack to None after tearing down on disconnect/close
+    if getattr(_active_tunnel, '_stack', None) is None:
+        return False
+    return True
+
+
+async def _ensure_userspace_rsd(target_udid, force_reconnect=False):
+    global _active_tunnel, _active_tunnel_udid, _active_rsd, rsd_host, rsd_port, rsd_data
+    if not force_reconnect and _is_active_tunnel_alive(target_udid):
+        return _active_rsd
+    await _close_userspace_tunnel()
+    tunnel = UserspaceRsdTunnel(serial=target_udid, autopair=True)
+    rsd = await tunnel.aopen()
+    try:
+        await auto_mount(rsd)
+        logger.info(f"Developer disk image ready for {target_udid}")
+    except Exception as e:
+        logger.warning(f"auto_mount warning (may already be mounted): {e}")
+    _active_tunnel = tunnel
+    _active_tunnel_udid = target_udid
+    _active_rsd = rsd
+    rsd_host = rsd.service.address[0]
+    rsd_port = str(rsd.service.address[1])
+    rsd_data = [rsd_host, rsd_port]
+    rsd_data_map.setdefault(target_udid, {})[connection_type or 'USB'] = {"host": rsd_host, "port": rsd_port}
+    return rsd
+
+
+async def _set_location_userspace(target_udid, latitude, longitude):
+    global _active_dvt, _active_loc
+    last_err = None
+    for attempt in range(2):
+        try:
+            rsd = await _ensure_userspace_rsd(target_udid, force_reconnect=(attempt > 0))
+            if _active_loc is None:
+                dvt = DvtProvider(rsd)
+                await dvt.__aenter__()
+                loc = LocationSimulation(dvt)
+                await loc.__aenter__()
+                _active_dvt = dvt
+                _active_loc = loc
+            await _active_loc.set(float(latitude), float(longitude))
+            logger.warning(f"Location Set Successfully: {latitude}, {longitude}")
+            return
+        except Exception as e:
+            last_err = e
+            logger.warning(f"set_location attempt {attempt + 1} failed ({e}); resetting tunnel")
+            await _close_userspace_tunnel()
+            rsd_data_map.pop(target_udid, None)
+    raise last_err
+
+
+async def _stop_location_userspace():
+    await _close_location_session()
+    logger.warning("Location Cleared Successfully")
 
 
 
@@ -443,10 +575,17 @@ def get_wifi_with_retry(max_attempts=10):
     raise RuntimeError("No devices found after multiple attempts. Please see the FAQ.")
 @app.route('/stop_tunnel', methods=['POST'])
 def stop_tunnel_thread():
-    global terminate_tunnel_thread
+    global terminate_tunnel_thread, rsd_data, rsd_host, rsd_port
     logger.info("stop tunnel thread")
-    # Set the terminate flag to True to stop the thread
     terminate_tunnel_thread = True
+    try:
+        _run_pmd(_close_userspace_tunnel(), timeout=15)
+    except Exception as e:
+        logger.warning(f"Error closing tunnel: {e}")
+    rsd_data_map.clear()
+    rsd_data = None
+    rsd_host = None
+    rsd_port = None
     return jsonify("Tunnel stopped")
 
 @app.route('/api/data/<fuel_type>')
@@ -511,74 +650,60 @@ def check_pair_record(udid):
     return pair_record
 
 def check_developer_mode(udid, connection_type):
+    async def _check():
+        ld = await create_using_usbmux(udid, connection_type=connection_type, autopair=True)
+        try:
+            return await ld.get_developer_mode_status()
+        finally:
+            await ld.close()
+
     try:
-
-        logger.warning(f"Check Developer Mode")
-
-        lockdown = create_using_usbmux(udid, connection_type=connection_type, autopair=True)
-
-        result = lockdown.developer_mode_status
-        logger.info(f"Developer Mode Check result:  {result}")
-
-        # Check if developer mode is enabled
+        logger.warning("Check Developer Mode")
+        result = _run_pmd(_check(), timeout=30)
+        logger.info(f"Developer Mode Check result: {result}")
         if result:
             logger.info("Developer Mode is true")
             return True
-        else:
-            logger.warning("Developer Mode is false")
-            return False
-
-    except subprocess.CalledProcessError as e:
+        logger.warning("Developer Mode is false")
+        return False
+    except Exception as e:
+        logger.error(f"Error checking Developer Mode: {e}")
         return False
 
 
 def enable_developer_mode(udid, connection_type):
-    check_pair_record(udid)
-
+    async def _enable():
+        ld = await create_using_usbmux(udid, connection_type=connection_type, autopair=True)
+        try:
+            try:
+                await AmfiService(ld).enable_developer_mode()
+                logger.info("Enable complete")
+                return True, None
+            except DeviceHasPasscodeSetError:
+                try:
+                    await AmfiService(ld).reveal_developer_mode_option_in_ui()
+                    error_message = (
+                        "Your iPhone has a passcode set, so Apple blocks turning on Developer Mode automatically.\n\n"
+                        "You do NOT need to remove your passcode! The Developer Mode toggle has been revealed:\n"
+                        "1. On your iPhone, open Settings -> Privacy & Security -> Developer Mode.\n"
+                        "2. Turn it ON and tap Restart.\n"
+                        "3. After restarting, unlock your iPhone, tap Turn On, and enter your passcode.\n"
+                        "4. Click Refresh and Connect Device in GeoPort."
+                    )
+                except Exception as reveal_err:
+                    logger.error(f"Failed to reveal Developer Mode option: {reveal_err}")
+                    error_message = (
+                        "Your iPhone has a passcode set, so Developer Mode cannot be enabled automatically.\n\n"
+                        f"Also failed to reveal the toggle automatically: {reveal_err}"
+                    )
+                logger.error(f"{error_message}")
+                return False, error_message
+        finally:
+            await ld.close()
 
     logger.info(f"Connection Type: {connection_type}")
     logger.info("Enable Developer Mode")
-
-    home = get_home_folder()
-    logger.info(f"Pair Record Home: {home}")
-    #
-    # filename = get_remote_pairing_record_filename(udid)
-    # logger.info(f"Pair Record File: {filename}")
-    #
-    # pair_record = get_local_pairing_record(filename, home)
-    # logger.info(f"Pair Record: {pair_record}")
-    if connection_type == "Network":
-        if pair_record is None:
-            logger.error("Network: No Pair Record Found. Please use a USB cable first to create a pair record")
-            return False, "No Pair Record Found. Please use a USB cable first to create a pair record"
-    else:
-        logger.error("No Pair Record Found. USB cable detected. Creating a pair record")
-        pass
-        #return False, "No Pair Record Found. Please use a USB cable first to create a pair record"
-
-    lockdown = create_using_usbmux(
-        udid,
-        connection_type=connection_type,
-        autopair=True,
-        pairing_records_cache_folder=home)
-
-
-    try:
-
-        AmfiService(lockdown).enable_developer_mode()
-        logger.info("Enable complete, mount developer image...")
-        mount_developer_image()
-
-    except DeviceHasPasscodeSetError:
-        error_message = "Error: Device has a passcode set\n \n Please temporarily remove the passcode and run GeoPort again to enable Developer Mode \n \n Go to \"Settings - Face ID & Passcode\"\n"
-        logger.error(f"{error_message}")
-        return False, error_message
-
-    # except Exception as e:  # Catch any other exception
-    #     logger.error(f"An error occurred: {str(e)}")
-    #     return False, f"An error occurred: {str(e)}"
-
-    return True, None
+    return _run_pmd(_enable(), timeout=30)
 
 
 
@@ -621,21 +746,16 @@ def connect_device():
 
 
 
-    if udid in rsd_data_map:
-        if connection_type in rsd_data_map[udid]:
-            logger.info(f"Connect_Device Map - Looking for {udid} in {connection_type}")
-            rsd_data = rsd_data_map[udid][connection_type]
-
-            rsd_host = rsd_data['host']
-            rsd_port = rsd_data['port']
-
-            logger.info(f"RSD in udid mapping is: {rsd_data}")
-            logger.info("RSD already created. Reusing connection")
-            logger.info(f"RSD Data: {rsd_data}")
+    if _is_active_tunnel_alive(udid):
+        cached = rsd_data_map.get(udid, {}).get(connection_type)
+        if cached and cached.get('host') and cached.get('port'):
+            logger.info(f"Connect_Device Map - Reusing live RSD for {udid} ({connection_type}): {cached}")
+            rsd_data = [cached['host'], cached['port']]
+            rsd_host = cached['host']
+            rsd_port = cached['port']
             return jsonify({'rsd_data': rsd_data})
-
-        # If no matching entry found for the udid and desired connection type
-        logger.info(f"No matching RSD entry found for udid: {udid} and connection type: {connection_type}")
+    else:
+        rsd_data_map.pop(udid, None)
 
 
     # Check if developer mode is enabled, and enable it if not
@@ -648,15 +768,16 @@ def connect_device():
         return connect_usb(data)
 
     elif connection_type == "Network":
-        check_pair_record(udid)
-
-        if pair_record is None:
-            logger.error("No Pair Record Found. Please use a USB Cable to create one")
-            return jsonify({"Error": "No Pair Record Found"})
-        result = connect_wifi(data)
-        #result = await connect_wifi(data)
-        #return await connect_wifi(data)
-        return result
+        # UserspaceRsdTunnel can connect over USB or Wi-Fi/RemotePairing without sudo
+        try:
+            rsd = _run_pmd(_ensure_userspace_rsd(udid), timeout=90)
+            rsd_host, rsd_port = rsd.service.address[0], str(rsd.service.address[1])
+            rsd_data = [rsd_host, rsd_port]
+            rsd_data_map.setdefault(udid, {})[connection_type] = {"host": rsd_host, "port": rsd_port}
+            return jsonify({'rsd_data': rsd_data})
+        except Exception as e:
+            logger.error(f"Wi-Fi connect error: {e}")
+            return jsonify({'error': str(e)})
 
     elif connection_type == "Manual":
         check_pair_record(udid)
@@ -689,69 +810,20 @@ def connect_usb(data):
         global rsd_data, rsd_host, rsd_port
 
         logger.info(f"USB data: {data}")
-
-        # Extract the udid from the request
         udid = data.get('udid', None)
         ios_version = data.get('ios_version')
-        #ios_version = "17.0"
         connection_type = data.get('connType')
         rsd_host = None
         rsd_port = None
 
         if ios_version is not None and is_major_version_17_or_greater(ios_version):
-            logger.info("iOS 17+ detected")
-
-
-            logger.info(f"iOS Version: {ios_version}")
-            if version_check(ios_version):
-                if sys.platform == 'win32':
-                    logger.warning("iOS is between 17.0 and 17.3.1, WHY?")
-                    logger.warning("You should upgrade to 17.4+")
-                    logger.error("We need to install a 3rd party driver for these versions")
-                    logger.error("which may stop working at any time")
-                    try:
-                        devices = get_devices_with_retry()
-                        logger.info(f"Devices: {devices}")
-                        rsd = [device for device in devices if device.udid == udid]
-                        if len(rsd) > 0:
-                            rsd = rsd[0]
-                        start_tunnel_thread(rsd)
-
-                    except RuntimeError as e:
-                        error_message = str(e)
-                        logger.error(f"Error: {error_message}")
-                        return jsonify({'error': 'No Devices Found'})
-                else:
-                    logger.warning("ios <17.4 on non-windows")
-                    try:
-                        devices = get_devices_with_retry()
-                        logger.info(f"Devices: {devices}")
-                        rsd = [device for device in devices if device.udid == udid]
-                        if len(rsd) > 0:
-                            rsd = rsd[0]
-                        start_tunnel_thread(rsd)
-
-                    except RuntimeError as e:
-                        error_message = str(e)
-                        logger.error(f"Error: {error_message}")
-                        return jsonify({'error': 'No Devices Found'})
-
-            else:
-                global lockdown
-                lockdown = create_using_usbmux(udid, autopair=True)
-                logger.info(f"Create Lockdown {lockdown}")
-                start_tcp_tunnel_thread(lockdown)
-
-
-            #time.sleep(3)
-            if not check_rsd_data():
-                logger.error("RSD Data is None, Perhaps the tunnel isn't established")
-            else:
-                rsd_data = rsd_host, rsd_port
-                logger.info(f"RSD Data: {rsd_data}")
-
+            logger.info(f"iOS {ios_version} detected — starting root-free UserspaceRsdTunnel")
+            rsd = _run_pmd(_ensure_userspace_rsd(udid), timeout=90)
+            rsd_host = rsd.service.address[0]
+            rsd_port = str(rsd.service.address[1])
+            rsd_data = [rsd_host, rsd_port]
             rsd_data_map.setdefault(udid, {})[connection_type] = {"host": rsd_host, "port": rsd_port}
-            logger.info(f"Device Connection Map: {rsd_data_map}")
+            logger.info(f"Userspace RSD connected: {rsd_data}")
             return jsonify({'rsd_data': rsd_data})
 
         elif ios_version is not None and not is_major_version_17_or_greater(ios_version):
@@ -953,13 +1025,11 @@ def run_wifi_tunnel():
 @app.route('/mount_developer_image', methods=['POST'])
 def mount_developer_image():
     try:
+        async def _mount():
+            rsd = await _ensure_userspace_rsd(udid)
+            await auto_mount(rsd)
 
-        global lockdown
-        lockdown = create_using_usbmux(udid, autopair=True)
-        logger.info(f"mount lockdown: {lockdown}")
-
-        auto_mount(lockdown)
-
+        _run_pmd(_mount(), timeout=90)
         return 'Developer image mounted successfully'
     except Exception as e:
         error_message = str(e)
@@ -1055,114 +1125,73 @@ def stop_set_location_thread():
 @app.route('/set_location', methods=['POST'])
 def set_location():
     try:
-        global rsd_data, rsd_host, rsd_port
-        global location
-        global udid, connection_type
-        global ios_version
+        global location, udid, ios_version
+        if not udid:
+            return jsonify({'error': 'No device connected'})
+        if not location:
+            return jsonify({'error': 'No location selected'})
 
-        if ios_version is not None and is_major_version_17_or_greater(ios_version):
-            # Split the location string into latitude and longitude
-            latitude, longitude = location.split()
-
-            #asyncio.run(set_location_thread(latitude, longitude))
-            start_set_location_thread(latitude, longitude)
-
-            return 'Location set successfully'
-
-        elif ios_version is not None and not is_major_version_17_or_greater(ios_version):
-            global lockdown
-            # Split the location string into latitude and longitude
-            latitude, longitude = location.split()
-
-            mount_developer_image()
-            #asyncio.run(set_location_thread(latitude, longitude))
-            start_set_location_thread(latitude, longitude)
-
-
-            return 'Location set successfully'
-
-        else:
-            # Invalid ios_version
-            return jsonify({'error': 'No iOS version present'})
-
+        latitude, longitude = location.replace(',', ' ').split()[:2]
+        _run_pmd(_set_location_userspace(udid, latitude, longitude), timeout=60)
+        return 'Location set successfully'
     except Exception as e:
         error_message = str(e)
-        return jsonify({'error': error_message})
+        logger.error(f"Error setting location: {error_message}")
+        return jsonify({'error': error_message}), 500
 
 
 @app.route('/stop_location', methods=['POST'])
-async def stop_location():
+def stop_location():
     try:
-        stop_set_location_thread()
-        global rsd_data
-        global rsd_host
-        global rsd_port
-        global lockdown
-        global ios_version, udid, connection_type
-        logger.info(f"stop set location data:  {rsd_data}")
-
-
-        if udid in rsd_data_map:
-            if connection_type in rsd_data_map[udid]:
-                rsd_data = rsd_data_map[udid][connection_type]
-
-                rsd_host = rsd_data['host']
-                rsd_port = rsd_data['port']
-
-            if ios_version is not None and is_major_version_17_or_greater(ios_version):
-                async with RemoteServiceDiscoveryService((rsd_host, rsd_port)) as sp_rsd:
-                    with DvtSecureSocketProxyService(sp_rsd) as dvt:
-                        LocationSimulation(dvt).clear()
-                        logger.warning("Location Cleared Successfully")
-                return 'Location cleared successfully'
-
-            elif ios_version is not None and not is_major_version_17_or_greater(ios_version):
-                with DvtSecureSocketProxyService(lockdown=lockdown) as dvt:
-
-                    LocationSimulation(dvt).clear()
-                    logger.warning("Location Cleared Successfully")
-                return 'Location cleared successfully'
+        _run_pmd(_stop_location_userspace(), timeout=30)
         return 'Location cleared successfully'
     except Exception as e:
         error_message = str(e)
-        return jsonify({'error': error_message})
+        logger.error(f"Error stopping location: {error_message}")
+        return jsonify({'error': error_message}), 500
 
 
 def get_github_version():
     try:
         # Make a request to the GitHub API to get the content of CURRENT_VERSION file
         url = f'https://raw.githubusercontent.com/{GITHUB_REPO}/main/{CURRENT_VERSION_FILE}'
-        response = requests.get(url)
+        response = requests.get(url, timeout=5)
 
         response.raise_for_status()
 
-        # Parse the content of the file
-        github_version = response.text.strip()
-
-
-        return github_version
-    except requests.RequestException as e:
-
+        # Parse only the version line (ignore trailing key=value metadata lines)
+        lines = [line.strip() for line in response.text.splitlines() if line.strip()]
+        if not lines:
+            return None
+        return lines[0].lstrip('vV')
+    except requests.RequestException:
         return None
 
 
 def get_github_broadcast():
     try:
-        # Make a request to the GitHub API to get the content of CURRENT_VERSION file
+        # Make a request to the GitHub API to get the content of BROADCAST file
         url = f'https://raw.githubusercontent.com/{GITHUB_REPO}/main/{BROADCAST_FILE}'
-        logger.error(f"Github URL: {url}")
+        response = requests.get(url, timeout=5)
+        response.raise_for_status()
 
-        response = requests.get(url, verify=False)
-        logger.error(f"github response: {response}")
-        #response.raise_for_status()
-
-        # Parse the content of the file
         github_broadcast = response.text.strip()
-        logger.error(f"GITHUB BROADCAST MESSAGE:")
+        if not github_broadcast:
+            return None
+        # Legacy template escapes broadcast text in an alert div; skip raw HTML/script payloads
+        if re.search(r'<\s*(script|html|body|div|style)\b', github_broadcast, re.IGNORECASE):
+            logger.info("Skipping HTML/script GitHub broadcast payload")
+            return None
 
         return github_broadcast
-    except requests.RequestException as e:
+    except requests.RequestException:
+        return None
 
+
+def _parse_version_tuple(version_str):
+    try:
+        return tuple(int(part) for part in str(version_str).strip().lstrip('vV').split('.'))
+    except (ValueError, AttributeError):
         return None
 
 
@@ -1177,115 +1206,40 @@ async def get_network_devices():
 
 @app.route('/list_devices')
 def py_list_devices():
-    try:
+    async def _list():
         connected_devices = {}
-
-        # Retrieve all devices
-        all_devices = list_devices()
-        #wifi_devices = None
-        #wifi_devices = asyncio.run(get_network_devices())
+        all_devices = await list_devices()
         logger.info(f"\n\nRaw Devices:  {all_devices}\n")
-        #logger.info(f"\n\nWifi Devices:  {wifi_devices}\n")
-
-
-        if wifihost:
-            udid = args.udid
-            logger.warning(f"Wifi requested to {wifihost}")
-            logger.warning(f"udid: {udid}")
-            lockdown = create_using_tcp(hostname=wifihost, identifier=udid)
-
-            # udid = lockdown.udid
-            # print("wifi udid", udid)
-            info = lockdown.short_info
-            logger.warning(f"Wifi Short Info: {info}")
-            # Modify the info dictionary to include wifiConState
-            wifi_connection_state = lockdown.enable_wifi_connections = True
-            info['wifiState'] = wifi_connection_state
-
-            # Modify the info dictionary to include user locale
-            info['userLocale'] = get_user_country()
-
-            info['ConnectionType'] = 'Network'
-
-            # Substitute "Network" with "Wifi" in the connection_type
-            connection_type = "Manual Wifi"
-            # if connection_type == "Network":
-            #     connection_type = "Wifi"
-
-            # If the serial already exists in the connected_devices dictionary
-            if udid in connected_devices:
-                # If the connection_type already exists under the serial, append the device to the list
-                if connection_type in connected_devices[udid]:
-                    connected_devices[udid][connection_type].append(info)
-                # If the connection_type doesn't exist under the serial, create a new list with the device
-                else:
-                    connected_devices[udid][connection_type] = [info]
-            # If the serial is new, create a new dictionary entry with the connection_type as a list
-            else:
-                connected_devices[udid] = {connection_type: [info]}
-
-
-
-
-
-
-        # Iterate through all devices
+        country = get_user_country()
 
         for device in all_devices:
-            udid = device.serial
-            connection_type = device.connection_type
+            dev_udid = device.serial
+            dev_conn_type = device.connection_type
+            ld = await create_using_usbmux(dev_udid, connection_type=dev_conn_type, autopair=True)
+            try:
+                info = dict(ld.short_info)
+                wifi_connection_state = await ld.get_enable_wifi_connections()
+                if not wifi_connection_state:
+                    logger.info("Enabling Wifi Connections")
+                    await ld.set_enable_wifi_connections(True)
+                    wifi_connection_state = True
+                info['wifiState'] = wifi_connection_state
+                info['userLocale'] = country
+            finally:
+                await ld.close()
 
-            # Create lockdown and info variables
-            #global lockdown
-            lockdown = create_using_usbmux(udid, connection_type=connection_type, autopair=True)
-            info = lockdown.short_info
+            label = "Wifi" if dev_conn_type == "Network" else dev_conn_type
+            connected_devices.setdefault(dev_udid, {}).setdefault(label, []).append(info)
 
+        return connected_devices
 
-            wifi_connection_state = lockdown.enable_wifi_connections
-
-            if wifi_connection_state == False:
-                logger.info("Enabling Wifi Connections")
-                wifi_connection_state = lockdown.enable_wifi_connections = True
-                logger.info(f"Wifi Connection State: True")
-
-            # Modify the info dictionary to include wifiConState
-            info['wifiState'] = wifi_connection_state
-
-            # Modify the info dictionary to include user locale
-            info['userLocale'] = get_user_country()
-
-            # Substitute "Network" with "Wifi" in the connection_type
-            if connection_type == "Network":
-                connection_type = "Wifi"
-
-            # If the serial already exists in the connected_devices dictionary
-            if udid in connected_devices:
-                # If the connection_type already exists under the serial, append the device to the list
-                if connection_type in connected_devices[udid]:
-                    connected_devices[udid][connection_type].append(info)
-                # If the connection_type doesn't exist under the serial, create a new list with the device
-                else:
-                    connected_devices[udid][connection_type] = [info]
-            # If the serial is new, create a new dictionary entry with the connection_type as a list
-            else:
-                connected_devices[udid] = {connection_type: [info]}
-
+    try:
+        connected_devices = _run_pmd(_list(), timeout=30)
         logger.info(f"\n\nConnected Devices: {connected_devices}\n")
-
-        # Check if running as sudo
-        if current_platform == "darwin":
-            if os.geteuid() != 0:
-                logger.error("*********************** WARNING ***********************")
-                logger.error("Not running as Sudo, this probably isn't going to work")
-                logger.error("*********************** WARNING ***********************")
         return jsonify(connected_devices)
-
-    except ConnectionAbortedError as e:
-        logger.error(f"ConnectionAbortedError occurred: {e}")
-        return {"error"}
-
     except Exception as e:
         error_message = str(e)
+        logger.error(f"Error listing devices: {error_message}")
         return jsonify({'error': error_message})
 
 def clear_geoport():
@@ -1318,21 +1272,11 @@ def clear_old_geoport():
 
 def shutdown_server():
     logger.warning("shutdown server")
-    asyncio.run(stop_location())
-    stop_set_location_thread()
-    stop_tunnel_thread()
-    cancel_async_tasks()
-    terminate_threads()
-
-
-    # Terminate the current process
+    try:
+        _run_pmd(_close_userspace_tunnel(), timeout=15)
+    except Exception as e:
+        logger.warning(f"Error during shutdown tunnel cleanup: {e}")
     clear_geoport()
-
-    logger.error("OS Kill")
-    os.kill(os.getpid(), signal.SIGINT)
-    list_threads()
-    terminate_threads()
-    logger.error("sys exit")
     os._exit(0)
 
 
@@ -1393,13 +1337,13 @@ def index():
     logger.info(f"GitHub Version = {github_version}")
 
     #list_devices()
-    # Compare with the locally hardcoded version
-    if github_version and github_version > APP_VERSION_NUMBER:
+    # Compare parsed semantic version tuples with the locally hardcoded version
+    remote_ver = _parse_version_tuple(github_version) if github_version else None
+    local_ver = _parse_version_tuple(APP_VERSION_NUMBER)
+    if remote_ver and local_ver and remote_ver > local_ver:
         version_message = f"Update available. New Version is {github_version}"
-
-    elif github_version and github_version < APP_VERSION_NUMBER:
+    elif remote_ver and local_ver and remote_ver < local_ver:
         version_message = f"Beta Testing. App version is {APP_VERSION_NUMBER} - github is {github_version}"
-
     else:
         version_message = None
 
