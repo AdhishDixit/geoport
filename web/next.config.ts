@@ -1,6 +1,8 @@
 import type { NextConfig } from "next";
 
-const flaskUrl = process.env.GEOPORT_FLASK_URL || "http://127.0.0.1:54321";
+const configuredFlaskUrl = process.env.GEOPORT_FLASK_URL;
+const isVercel = process.env.VERCEL === "1";
+const flaskUrl = configuredFlaskUrl || (isVercel ? "" : "http://127.0.0.1:54321");
 
 const nextConfig: NextConfig = {
   cacheComponents: true,
@@ -14,6 +16,9 @@ const nextConfig: NextConfig = {
     },
   },
   async rewrites() {
+    if (!flaskUrl) {
+      return [];
+    }
     return [
       {
         source: "/api/geoport/:path*",
