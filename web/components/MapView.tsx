@@ -106,7 +106,13 @@ export default function MapView({
     markerRef.current = marker;
     savedLayerRef.current = savedLayer;
 
+    const ro = new ResizeObserver(() => {
+      map.invalidateSize();
+    });
+    ro.observe(containerRef.current);
+
     return () => {
+      ro.disconnect();
       map.remove();
       mapRef.current = null;
       tileRef.current = null;
